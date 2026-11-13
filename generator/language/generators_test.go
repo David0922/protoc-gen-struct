@@ -251,8 +251,9 @@ func newOptionalFieldFile() *descriptorpb.FileDescriptorProto {
 	)
 }
 
-// TestGoGeneratorOptionalFields tests that proto3 optional fields get omitempty in Go, and that
-// fields without the optional keyword do not
+// TestGoGeneratorOptionalFields tests that proto3 optional fields become pointers tagged omitzero
+// (JSON) and omitempty (YAML) in Go, and that fields without the optional keyword do not. JSON uses
+// omitzero because encoding/json/v2's omitempty would also drop a pointer to ""
 func TestGoGeneratorOptionalFields(t *testing.T) {
 	file := newOptionalFieldFile()
 	code, err := NewGoGenerator(NewTypeRegistry([]*descriptorpb.FileDescriptorProto{file}, []string{file.GetName()})).Generate(file)
@@ -260,14 +261,14 @@ func TestGoGeneratorOptionalFields(t *testing.T) {
 		t.Fatalf("Generate() error = %v", err)
 	}
 
-	// a pointer is what actually carries presence: omitempty on a value field cannot tell a field
+	// a pointer is what actually carries presence: an omit option on a value field cannot tell a field
 	// explicitly set to its zero value apart from an unset one
-	if !strings.Contains(code, "Nickname *string `json:\"nickname,omitempty\" yaml:\"nickname,omitempty\"`") {
-		t.Errorf("Generated code missing pointer and omitempty tags for optional string field:\n%s", code)
+	if !strings.Contains(code, "Nickname *string `json:\"nickname,omitzero\" yaml:\"nickname,omitempty\"`") {
+		t.Errorf("Generated code missing pointer and omit tags for optional string field:\n%s", code)
 	}
 
-	if !strings.Contains(code, "Age *int32 `json:\"age,omitempty\" yaml:\"age,omitempty\"`") {
-		t.Errorf("Generated code missing pointer and omitempty tags for optional int field:\n%s", code)
+	if !strings.Contains(code, "Age *int32 `json:\"age,omitzero\" yaml:\"age,omitempty\"`") {
+		t.Errorf("Generated code missing pointer and omit tags for optional int field:\n%s", code)
 	}
 
 	if !strings.Contains(code, "FirstName string `json:\"first_name\" yaml:\"first_name\"`") {
@@ -970,7 +971,7 @@ func TestCppResetsSingularMembersBeforeDecode(t *testing.T) {
 }
 
 // TestGoResetsReceiverBeforeDecode tests that the Go decoders zero the receiver first. both
-// encoding/json and yaml leave a field the document omits untouched and merge into an existing
+// encoding/json/v2 and yaml leave a field the document omits untouched and merge into an existing
 // map, so without the reset a second decode into the same value would keep the first document's
 // scalars and accumulate its map entries -- while the other three generators rebuild the whole
 // message
@@ -987,6 +988,7 @@ func TestGoResetsReceiverBeforeDecode(t *testing.T) {
 	}
 
 	for _, want := range []string{
+		"\t\"encoding/json/v2\"\n",
 		"func (x *Person) FromJSON(data []byte) error {\n\t*x = Person{}\n\treturn json.Unmarshal(data, x)\n}",
 		"func (x *Person) FromYAML(data []byte) error {\n\t*x = Person{}\n\treturn yaml.Unmarshal(data, x)\n}",
 	} {
@@ -996,8 +998,8 @@ func TestGoResetsReceiverBeforeDecode(t *testing.T) {
 	}
 }
 
-// TestGoRepeatedAndMapOmitEmpty tests that repeated fields and maps are tagged omitempty. a nil
-// slice or map otherwise marshals to JSON null, which the C++ reader throws on
+// TestGoRepeatedAndMapOmitEmpty tests that repeated fields and maps are tagged omitempty. proto3
+// gives them no presence, so an empty one is left out of the output
 func TestGoRepeatedAndMapOmitEmpty(t *testing.T) {
 	entry := testutil.NewMessage("MetaEntry", []*descriptorpb.FieldDescriptorProto{
 		testutil.NewStringField("key", 1, false),

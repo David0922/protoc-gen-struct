@@ -139,7 +139,7 @@ func (g *GoGenerator) writeGoImports(messages []*MessageRef, externals []*descri
 	// always include serialization imports
 	// all generated messages have serialization methods
 	fmt.Fprint(g.buf, "import (\n")
-	fmt.Fprint(g.buf, "\t\"encoding/json\"\n")
+	fmt.Fprint(g.buf, "\t\"encoding/json/v2\"\n")
 	fmt.Fprint(g.buf, "\n")
 	fmt.Fprint(g.buf, "\t\"go.yaml.in/yaml/v4\"\n")
 
@@ -205,27 +205,32 @@ func (g *GoGenerator) generateGoMessage(msg *MessageRef) error {
 }
 
 // getGoTag returns the struct tag for a FieldInfo. fields declared `optional` in proto3 are
-// generated as pointers and tagged omitempty, so a nil pointer is left out of the encoded
-// JSON/YAML while a pointer to the zero value is still written
+// generated as pointers, so a nil pointer is left out of the encoded JSON/YAML while a pointer to
+// the zero value is still written. the JSON tag uses omitzero rather than omitempty:
+// encoding/json/v2 defines omitempty by the encoded JSON value, so it would also drop a pointer to
+// "" (which encodes as an empty string) and lose the field's presence. omitzero omits only the
+// nil pointer. yaml's omitempty already treats a non-nil pointer as non-empty
 //
-// repeated fields and maps are tagged omitempty too, for a different reason: a nil slice or map
-// marshals to JSON null, which the C++ reader rejects outright when it tries to decode the value.
-// proto3 gives them no presence -- empty and absent mean the same thing -- so omitting an empty
-// one is both safe and what canonical protobuf JSON does
+// repeated fields and maps are tagged omitempty: proto3 gives them no presence -- empty and absent
+// mean the same thing -- so leaving out an empty one is both safe and what canonical protobuf JSON
+// does
 //
 // field: the FieldInfo to build the tag for
 //
 // the struct tag body, without the surrounding backquotes
 func (g *GoGenerator) getGoTag(field *FieldInfo) string {
-	if field.IsOptional || field.IsRepeated || field.IsMap {
+	if field.IsOptional {
+		return fmt.Sprintf(`json:"%s,omitzero" yaml:"%s,omitempty"`, field.ProtoName, field.ProtoName)
+	}
+	if field.IsRepeated || field.IsMap {
 		return fmt.Sprintf(`json:"%s,omitempty" yaml:"%s,omitempty"`, field.ProtoName, field.ProtoName)
 	}
 	return fmt.Sprintf(`json:"%s" yaml:"%s"`, field.ProtoName, field.ProtoName)
 }
 
 // getGoType returns the Go type for a FieldInfo. a field declared `optional` in proto3 becomes a
-// pointer: omitempty alone cannot express presence, since it treats a field set to its zero value
-// exactly like an unset one, and for a struct field it does nothing at all
+// pointer: an omit option alone cannot express presence, since it treats a field set to its zero
+// value exactly like an unset one
 //
 // field: the FieldInfo to get the Go type for
 //
@@ -341,7 +346,7 @@ func (g *GoGenerator) writeGoToJSON(msgName string) {
 
 // writeGoFromJSON writes the FromJSON deserialization function for a struct. unmarshals JSON data into the struct. function signature: func (x *TypeName) FromJSON(data []byte) error
 //
-// the receiver is zeroed first, so decoding is a full load rather than a patch. encoding/json
+// the receiver is zeroed first, so decoding is a full load rather than a patch. encoding/json/v2
 // leaves a field the document omits untouched and merges into an existing map, so without this a
 // second decode into the same value would keep the first one's scalars and accumulate map entries
 // -- while the C++, Python and TypeScript decoders all rebuild the whole message

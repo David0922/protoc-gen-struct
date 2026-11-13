@@ -37,12 +37,12 @@ stay distinct.
 A field declared `optional` in proto3 is generated so that "unset" is distinguishable from "set to
 the zero value":
 
-| Language   | Declaration                                  | Behaviour                                 |
-| ---------- | -------------------------------------------- | ----------------------------------------- |
-| C++        | `std::optional<T> x;`                        | unset fields are skipped when serializing |
-| Go         | `X *T` with `omitempty` in the JSON/YAML tag | a nil pointer is omitted from the output  |
-| Python     | `x: T \| None = None`                        | `None` represents an unset field          |
-| TypeScript | `x?: T`                                      | the property may be left off entirely     |
+| Language   | Declaration                                             | Behaviour                                 |
+| ---------- | ------------------------------------------------------- | ----------------------------------------- |
+| C++        | `std::optional<T> x;`                                   | unset fields are skipped when serializing |
+| Go         | `X *T` with `omitzero`/`omitempty` in the JSON/YAML tag | a nil pointer is omitted from the output  |
+| Python     | `x: T \| None = None`                                   | `None` represents an unset field          |
+| TypeScript | `x?: T`                                                 | the property may be left off entirely     |
 
 ```proto
 message Person {
@@ -54,7 +54,7 @@ message Person {
 ```go
 type Person struct {
 	FirstName string `json:"first_name" yaml:"first_name"`
-	MiddleName *string `json:"middle_name,omitempty" yaml:"middle_name,omitempty"`
+	MiddleName *string `json:"middle_name,omitzero" yaml:"middle_name,omitempty"`
 }
 ```
 
@@ -79,9 +79,12 @@ export interface Person {
 }
 ```
 
-Go uses a pointer rather than a bare `omitempty` because `omitempty` alone cannot express
-presence: it treats a field explicitly set to its zero value exactly like an unset one, and on a
-struct field it has no effect at all.
+Go uses a pointer rather than a bare omit option because an omit option alone cannot express
+presence: it treats a field explicitly set to its zero value exactly like an unset one. The JSON
+tag uses `omitzero` rather than `omitempty` because `encoding/json/v2` defines `omitempty` by
+the encoded value, so it would also drop a pointer to `""`.
+
+The generated Go code imports `encoding/json/v2`, so it requires Go 1.27 or later.
 
 `optional` applies to singular fields only — proto3 does not allow it on `repeated` fields or
 maps, which already represent absence as "empty".
@@ -115,7 +118,7 @@ Each of these is refused with an error rather than generated incorrectly:
 - `enum` — use integers instead
 - `bytes` — not supported
 - `oneof` — would need a tagged union to be represented faithfully
-- `map` with a `bool` key — Go's `encoding/json` cannot encode one, so it could never round-trip
+- `map` with a `bool` key — Go's `encoding/json/v2` cannot encode one, so it could never round-trip
 - circular message references
 - any syntax other than `proto3`
 
@@ -194,7 +197,7 @@ For other languages, replace `--struct_opt=go` with:
 package testpkg
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 
 	"go.yaml.in/yaml/v4"
 )

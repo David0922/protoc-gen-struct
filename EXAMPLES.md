@@ -44,7 +44,7 @@ Nested messages are flattened into file scope under a qualified name, so `User.I
 package myapp
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 
 	"go.yaml.in/yaml/v4"
 )
@@ -505,7 +505,7 @@ reported when it would matter; the other three languages are unaffected.
 
 | Proto Type | Go                    | C++                | Python              | TypeScript           |
 | ---------- | --------------------- | ------------------ | ------------------- | -------------------- |
-| optional T | \*T, tagged omitempty | std::optional\<T\> | T \| None, `= None` | T (declared `x?: T`) |
+| optional T | \*T, tagged omitzero (JSON) / omitempty (YAML) | std::optional\<T\> | T \| None, `= None` | T (declared `x?: T`) |
 
 ## Optional Fields
 
@@ -524,15 +524,15 @@ message Person {
 
 ### Go
 
-`optional` generates a pointer, tagged `omitempty`. A nil pointer is left out of the encoded
-output; a pointer to the zero value is still written, which is what distinguishes "unset" from
-"set to the zero value":
+`optional` generates a pointer, tagged `omitzero` for JSON and `omitempty` for YAML. A nil
+pointer is left out of the encoded output; a pointer to the zero value is still written, which
+is what distinguishes "unset" from "set to the zero value":
 
 ```go
 type Person struct {
 	FirstName string `json:"first_name" yaml:"first_name"`
-	MiddleName *string `json:"middle_name,omitempty" yaml:"middle_name,omitempty"`
-	HeightCm *int32 `json:"height_cm,omitempty" yaml:"height_cm,omitempty"`
+	MiddleName *string `json:"middle_name,omitzero" yaml:"middle_name,omitempty"`
+	HeightCm *int32 `json:"height_cm,omitzero" yaml:"height_cm,omitempty"`
 }
 ```
 
@@ -780,8 +780,8 @@ identical choices about what to emit:
 | an empty list or map vs. a missing one       | interchangeable                          |
 | an empty document (`{}`, `null`, empty YAML) | a fully zero-valued message              |
 
-Go omits an empty `repeated` field or map, since a nil slice would otherwise encode as `null`;
-C++ and Python write `[]`/`{}`. Both forms load correctly in all four languages.
+Go omits an empty `repeated` field or map, since proto3 gives them no presence and canonical
+protobuf JSON leaves them out; C++ and Python write `[]`/`{}`. Both forms load correctly in all four languages.
 
 Integer map keys are written as strings in JSON, as JSON requires, and converted back on read, so
 `map<int64, T>` round-trips as the declared type:

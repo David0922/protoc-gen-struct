@@ -189,7 +189,7 @@ func TestValidateRejectsNonProto3(t *testing.T) {
 }
 
 // TestValidateRejectsBoolMapKey tests that a bool map key is refused. proto allows it, but Go's
-// encoding/json cannot marshal a map keyed by bool at all, so such a message could never
+// encoding/json/v2 cannot marshal a map keyed by bool at all, so such a message could never
 // round-trip
 func TestValidateRejectsBoolMapKey(t *testing.T) {
 	entry := testutil.NewMessage("BEntry", []*descriptorpb.FieldDescriptorProto{

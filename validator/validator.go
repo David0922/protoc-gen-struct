@@ -277,7 +277,7 @@ func (v *validation) validateField(field *descriptorpb.FieldDescriptorProto, msg
 }
 
 // validateMapKey rejects map key types the generated code cannot carry across languages. proto
-// allows a bool key, but Go's encoding/json refuses to marshal a map keyed by one at all, so a
+// allows a bool key, but Go's encoding/json/v2 refuses to marshal a map keyed by one at all, so a
 // message using it could never round-trip. every other legal key type -- the integers and string
 // -- is handled
 //
