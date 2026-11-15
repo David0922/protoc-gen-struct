@@ -87,8 +87,20 @@ func (x *Person) FromYAML(data []byte) error {
 	return yaml.Unmarshal(data, x)
 }
 
-// ... (Book struct and methods follow same pattern)
+// Book is a generated struct from proto message myapp.Book
+type Book struct {
+	Title string `json:"title" yaml:"title"`
+	Pages int32 `json:"pages" yaml:"pages"`
+	Author Person `json:"author" yaml:"author"`
+	Tags []string `json:"tags,omitempty" yaml:"tags,omitempty"`
+}
+
+// ... (Book methods follow same pattern)
 ```
+
+`Tags` is the only field above with an omit option: a repeated field or map is tagged
+`omitempty`, while a plain singular field — one declared without `optional`, `repeated` or `map`,
+`Author` included — is always written. The full rule is under [Go Struct Tags](#go-struct-tags).
 
 ## Generated C++ Code
 
@@ -503,9 +515,82 @@ reported when it would matter; the other three languages are unaffected.
 
 ### Optional Types
 
-| Proto Type | Go                    | C++                | Python              | TypeScript           |
-| ---------- | --------------------- | ------------------ | ------------------- | -------------------- |
-| optional T | \*T, tagged omitzero (JSON) / omitempty (YAML) | std::optional\<T\> | T \| None, `= None` | T (declared `x?: T`) |
+| Proto Type | Go  | C++                | Python              | TypeScript           |
+| ---------- | --- | ------------------ | ------------------- | -------------------- |
+| optional T | \*T | std::optional\<T\> | T \| None, `= None` | T (declared `x?: T`) |
+
+### Go Struct Tags
+
+`omitzero` and `omitempty` are Go struct tag options, so only the Go output carries them. Which
+one a field gets is decided by the kind of proto field, not by its element type — a scalar and a
+message are tagged alike.
+
+A **singular** field is one that holds at most one value: any field that is neither `repeated`
+nor a `map`, whether its type is a scalar or a message. It comes in two forms:
+
+- **plain singular** — declared with no label (`string name = 1;`). It has no "unset" state and
+  always holds a value, the zero value by default.
+- **optional singular** — declared with `optional` (`optional string nickname = 3;`). It tracks
+  presence, so "unset" differs from "set to the zero value". `optional` is only legal on a
+  singular field, so every optional field is an optional singular field.
+
+The example declarations are the fields of the `Person` message below:
+
+| Field kind                | Example declaration               | Go type             | `json` tag  | `yaml` tag  | Left out of the output when           |
+| ------------------------- | --------------------------------- | ------------------- | ----------- | ----------- | ------------------------------------- |
+| plain singular scalar     | `string name = 1;`                | `string`            | _(none)_    | _(none)_    | never; the zero value is written      |
+| plain singular message    | `Address home = 2;`               | `Address`           | _(none)_    | _(none)_    | never; written even when all-zero     |
+| optional singular scalar  | `optional string nickname = 3;`   | `*string`           | `omitzero`  | `omitempty` | the pointer is `nil`                  |
+| optional singular message | `optional Address work = 4;`      | `*Address`          | `omitzero`  | `omitempty` | the pointer is `nil`                  |
+| repeated                  | `repeated string tags = 5;`       | `[]string`          | `omitempty` | `omitempty` | the slice is `nil` or has no elements |
+| map                       | `map<string, string> labels = 6;` | `map[string]string` | `omitempty` | `omitempty` | the map is `nil` or has no entries    |
+
+So `omitzero` is used only on the `json` key of an optional singular field; `omitempty` is used
+on the `yaml` key of an optional singular field and on both keys of a repeated field or map; a
+plain singular field gets neither. The README explains why each one was chosen.
+
+```proto
+message Address { string city = 1; }
+
+message Person {
+  string name = 1;
+  Address home = 2;
+  optional string nickname = 3;
+  optional Address work = 4;
+  repeated string tags = 5;
+  map<string, string> labels = 6;
+}
+```
+
+```go
+type Person struct {
+	Name string `json:"name" yaml:"name"`
+	Home Address `json:"home" yaml:"home"`
+	Nickname *string `json:"nickname,omitzero" yaml:"nickname,omitempty"`
+	Work *Address `json:"work,omitzero" yaml:"work,omitempty"`
+	Tags []string `json:"tags,omitempty" yaml:"tags,omitempty"`
+	Labels map[string]string `json:"labels,omitempty" yaml:"labels,omitempty"`
+}
+```
+
+```go
+(&Person{}).ToJSON()
+// {"name":"","home":{"city":""}}
+// plain singular fields are written at their zero value; the rest are left out: the optional
+// singular fields because they are nil, the slice and map because they are empty
+
+nick := ""
+(&Person{Nickname: &nick, Work: &Address{}, Tags: []string{}, Labels: map[string]string{}}).ToJSON()
+// {"name":"","home":{"city":""},"nickname":"","work":{"city":""}}
+// an optional singular field set to a zero value is written; an empty slice or map is still
+// left out
+
+(&Person{Tags: []string{""}, Labels: map[string]string{"k": ""}}).ToJSON()
+// {"name":"","home":{"city":""},"tags":[""],"labels":{"k":""}}
+// a slice or map is judged by its length, not by what its elements hold
+```
+
+`ToYAML` leaves out the same fields in each case.
 
 ## Optional Fields
 
@@ -524,9 +609,11 @@ message Person {
 
 ### Go
 
-`optional` generates a pointer, tagged `omitzero` for JSON and `omitempty` for YAML. A nil
-pointer is left out of the encoded output; a pointer to the zero value is still written, which
-is what distinguishes "unset" from "set to the zero value":
+`optional` generates a pointer, tagged `omitzero` for JSON and `omitempty` for YAML — the only
+fields that get `omitzero` (see [Go Struct Tags](#go-struct-tags)). A nil pointer is left out of
+the encoded output; a pointer to the zero value is still written, which is what distinguishes
+"unset" from "set to the zero value". `MiddleName` and `HeightCm` are optional singular fields;
+`FirstName` is a plain singular field, so it carries no omit option and is always written:
 
 ```go
 type Person struct {
@@ -780,8 +867,9 @@ identical choices about what to emit:
 | an empty list or map vs. a missing one       | interchangeable                          |
 | an empty document (`{}`, `null`, empty YAML) | a fully zero-valued message              |
 
-Go omits an empty `repeated` field or map, since proto3 gives them no presence and canonical
-protobuf JSON leaves them out; C++ and Python write `[]`/`{}`. Both forms load correctly in all four languages.
+Go omits an empty `repeated` field or map — its tags carry `omitempty` — since proto3 gives them
+no presence and canonical protobuf JSON leaves them out; C++, Python and TypeScript write
+`[]`/`{}`. Both forms load correctly in all four languages.
 
 Integer map keys are written as strings in JSON, as JSON requires, and converted back on read, so
 `map<int64, T>` round-trips as the declared type:

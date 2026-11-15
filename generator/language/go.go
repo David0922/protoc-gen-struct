@@ -204,16 +204,34 @@ func (g *GoGenerator) generateGoMessage(msg *MessageRef) error {
 	return nil
 }
 
-// getGoTag returns the struct tag for a FieldInfo. fields declared `optional` in proto3 are
-// generated as pointers, so a nil pointer is left out of the encoded JSON/YAML while a pointer to
-// the zero value is still written. the JSON tag uses omitzero rather than omitempty:
-// encoding/json/v2 defines omitempty by the encoded JSON value, so it would also drop a pointer to
-// "" (which encodes as an empty string) and lose the field's presence. omitzero omits only the
-// nil pointer. yaml's omitempty already treats a non-nil pointer as non-empty
+// getGoTag returns the struct tag for a FieldInfo. the omit option depends only on the kind of
+// field, never on its element type, so a scalar and a message are tagged alike:
+//
+//	| field kind         | json tag  | yaml tag  | left out when   |
+//	| ------------------ | --------- | --------- | --------------- |
+//	| plain singular     | (none)    | (none)    | never           |
+//	| optional singular  | omitzero  | omitempty | pointer is nil  |
+//	| repeated, map      | omitempty | omitempty | nil or length 0 |
+//
+// a singular field is one that holds at most one value: neither repeated nor a map, whatever its
+// type. a plain singular field is declared with no label and has no "unset" state; an optional
+// singular field is declared `optional` and tracks presence. `optional` is only legal on a
+// singular field, so IsOptional alone identifies the second row
+//
+// fields declared `optional` in proto3 are generated as pointers, so a nil pointer is left out of
+// the encoded JSON/YAML while a pointer to the zero value is still written. the JSON tag uses
+// omitzero rather than omitempty: encoding/json/v2 defines omitempty by the encoded JSON value, so
+// it would also drop a pointer to "" (which encodes as an empty string) and lose the field's
+// presence. omitzero omits only the nil pointer. yaml's omitempty already treats a non-nil pointer
+// as non-empty
 //
 // repeated fields and maps are tagged omitempty: proto3 gives them no presence -- empty and absent
 // mean the same thing -- so leaving out an empty one is both safe and what canonical protobuf JSON
-// does
+// does. omitzero would not do here: it drops only a nil slice or map, and still writes an empty
+// non-nil one
+//
+// every other field -- a plain singular scalar or message -- gets no omit option and is always
+// written, zero value or not
 //
 // field: the FieldInfo to build the tag for
 //
