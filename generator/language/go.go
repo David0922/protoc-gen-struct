@@ -9,83 +9,71 @@ import (
 	"google.golang.org/protobuf/types/descriptorpb"
 )
 
-// GoGenerator generates Go code from proto files
-// it produces struct definitions with JSON/YAML serialization helpers
+// GoGenerator generates Go structs with JSON, YAML, textproto, and file I/O helpers
 type GoGenerator struct {
 	registry *TypeRegistry
 	buf      *bytes.Buffer
-
-	// per-file state, reset at the start of every Generate call
-	file    *descriptorpb.FileDescriptorProto
-	aliases map[string]string // proto file name -> the alias its package is imported under
-	// proto file names whose generated code lands in the same Go package as this file's, so
-	// their types are named unqualified and no import is emitted for them
-	samePackage map[string]bool
+	file     *descriptorpb.FileDescriptorProto
+	aliases  map[string]string
 }
 
-// NewGoGenerator creates a new Go code generator. takes a TypeRegistry for message type resolution
+// NewGoGenerator creates a GoGenerator backed by registry
 //
-// registry: TypeRegistry for type resolution
+// registry: TypeRegistry for resolving message references
 //
-// configured GoGenerator ready to generate Go code
+// gen: configured Go Generator
 func NewGoGenerator(registry *TypeRegistry) Generator {
-	return &GoGenerator{
-		registry: registry,
-		buf:      &bytes.Buffer{},
-	}
+	return &GoGenerator{registry: registry, buf: &bytes.Buffer{}}
 }
 
-// Generate generates Go code for a single proto file. produces struct definitions with JSON/YAML tags and serialization functions
+// Generate renders Go source code for file, including imports, structs, serialization/file methods, and textproto helpers
 //
-// file: the FileDescriptorProto to generate code for
+// side effects:
+// - resets g.buf and updates per-file generator state (g.file, g.aliases)
 //
-// code: the generated Go code
-// err: generation errors or nil
+// file: proto file descriptor to generate Go code for
+//
+// code: generated Go source code
+//
+// error: import resolution failure
 func (g *GoGenerator) Generate(file *descriptorpb.FileDescriptorProto) (string, error) {
 	g.buf.Reset()
 	g.file = file
 
 	messages := CollectMessages(file)
-
 	externals, err := g.resolveImports(messages)
 	if err != nil {
 		return "", err
 	}
 
-	// write package declaration. the go_package option names the package this file's code belongs
-	// to; without one, fall back to the proto package, which is dotted and so has to be sanitized
-	// into a legal Go identifier
 	pkg := goPackageName(file)
 	if pkg == "" {
 		pkg = "main"
 	}
-	fmt.Fprintf(g.buf, "package %s\n\n", pkg)
-
-	g.writeGoImports(messages, externals)
-
-	for _, msg := range messages {
-		if err := g.generateGoMessage(msg); err != nil {
-			return "", err
-		}
+	fmt.Fprintf(g.buf, "package %s\n", pkg)
+	fmt.Fprint(g.buf, "\n")
+	if len(messages) == 0 {
+		return g.buf.String(), nil
 	}
 
+	g.writeGoImports(externals)
+	for _, msg := range messages {
+		g.generateGoMessage(msg)
+	}
+	g.buf.WriteString(strings.ReplaceAll(goFileHelpers, "$H", FileHash(file.GetName())))
 	return g.buf.String(), nil
 }
 
-// resolveImports finds the proto files, other than the one being generated, whose types this
-// file refers to, and assigns each one the alias its package will be imported under. a Go import
-// needs a module path, and go_package is the only place a descriptor carries one, so a file that
-// omits the option cannot be imported and is reported rather than silently referenced
+// resolveImports finds external proto files referenced by messages, skips same-package files, and assigns unique import aliases
 //
-// several protos routinely share one go_package -- every .proto in a directory usually does --
-// and their generated code is then one Go package. such a file is not imported at all: emitting
-// an import for it would make the generated file import the very package it declares, which does
-// not compile. its types are named unqualified instead
+// side effects:
+// - sets g.aliases
 //
-// messages: the messages being generated
+// messages: messages being generated in g.file
 //
-// imports: the foreign files that need an import, sorted by proto file name
-// err: an unresolvable reference, or a referenced file with no go_package option
+// imports: foreign proto files requiring Go import declarations
+//
+// error: unresolved/ungenerated external reference or missing go_package option on an imported file
 func (g *GoGenerator) resolveImports(messages []*MessageRef) ([]*descriptorpb.FileDescriptorProto, error) {
 	externals, err := ExternalFiles(messages, g.file, g.registry)
 	if err != nil {
@@ -93,56 +81,39 @@ func (g *GoGenerator) resolveImports(messages []*MessageRef) ([]*descriptorpb.Fi
 	}
 
 	currentPath, _ := goPackageOption(g.file)
-
-	g.samePackage = make(map[string]bool, len(externals))
 	imports := make([]*descriptorpb.FileDescriptorProto, 0, len(externals))
 	for _, ext := range externals {
 		importPath, _ := goPackageOption(ext)
 		if importPath == "" {
-			return nil, fmt.Errorf(
-				"cannot generate Go for %s: it references types from %s, which declares no go_package option to import it by",
-				g.file.GetName(), ext.GetName())
+			return nil, fmt.Errorf("cannot generate Go for %s: %s declares no go_package option", g.file.GetName(), ext.GetName())
 		}
-		// only an explicit, matching go_package proves the two land in one package: without the
-		// option the package name is guessed from the proto package, which two files in different
-		// directories can share while their generated code cannot
 		if currentPath != "" && importPath == currentPath {
-			g.samePackage[ext.GetName()] = true
 			continue
 		}
 		imports = append(imports, ext)
 	}
 
-	// aliases must not shadow the serialization packages, land on a keyword, or collide with a
-	// type declared here
-	reserved := ReservedSet("go")
-	for _, msg := range messages {
-		reserved[EscapeIdentifier(msg.TypeName, "go")] = true
+	localNames := make([]string, len(messages))
+	for i, msg := range messages {
+		localNames[i] = EscapeIdentifier(msg.TypeName, "go")
 	}
-	g.aliases = AssignAliases(imports, reserved, goPackageName)
-
+	g.aliases = AssignAliases(imports, "go", localNames, goPackageName)
 	return imports, nil
 }
 
-// writeGoImports writes the import block for Go. includes the serialization packages plus one
-// import per proto file whose types this file references
+// writeGoImports writes the Go import block
 //
-// messages: the messages being generated
-// externals: the referenced foreign files
-func (g *GoGenerator) writeGoImports(messages []*MessageRef, externals []*descriptorpb.FileDescriptorProto) {
-	// only emit imports when at least one struct is actually generated, otherwise the generated
-	// file would not compile due to unused imports
-	if len(messages) == 0 {
-		return
-	}
-
-	// always include serialization imports
-	// all generated messages have serialization methods
+// side effects:
+// - writes import statements to g.buf
+//
+// externals: foreign proto files to import
+func (g *GoGenerator) writeGoImports(externals []*descriptorpb.FileDescriptorProto) {
 	fmt.Fprint(g.buf, "import (\n")
-	fmt.Fprint(g.buf, "\t\"encoding/json/v2\"\n")
+	for _, pkg := range []string{"bytes", "encoding/json/v2", "fmt", "os", "path/filepath", "reflect", "regexp", "strings"} {
+		fmt.Fprintf(g.buf, "\t%q\n", pkg)
+	}
 	fmt.Fprint(g.buf, "\n")
 	fmt.Fprint(g.buf, "\t\"go.yaml.in/yaml/v4\"\n")
-
 	if len(externals) > 0 {
 		fmt.Fprint(g.buf, "\n")
 		for _, ext := range externals {
@@ -150,260 +121,386 @@ func (g *GoGenerator) writeGoImports(messages []*MessageRef, externals []*descri
 			fmt.Fprintf(g.buf, "\t%s %q\n", g.aliases[ext.GetName()], importPath)
 		}
 	}
-
-	fmt.Fprint(g.buf, ")\n\n")
+	fmt.Fprint(g.buf, ")\n")
+	fmt.Fprint(g.buf, "\n")
 }
 
-// generateGoMessage generates a Go struct and its serialization functions for a message. handles nested messages and generates JSON/YAML serialization helpers
+// generateGoMessage emits a Go struct definition and its serialization/file methods for msg
 //
-// msg: the message to generate code for
+// side effects:
+// - writes struct and method definitions to g.buf
 //
-// err: generation errors or nil
-func (g *GoGenerator) generateGoMessage(msg *MessageRef) error {
-	fields, err := GetMessageFields(msg.Descriptor, g.registry)
-	if err != nil {
-		return err
-	}
-
+// msg: message reference to emit
+func (g *GoGenerator) generateGoMessage(msg *MessageRef) {
 	typeName := EscapeIdentifier(msg.TypeName, "go")
-
-	// two proto names can title-case to one Go name -- "user_id" and "userId" both give "UserId"
-	// -- and emitting both would declare the field twice
-	names := make([]string, len(fields))
-	for i, field := range fields {
-		names[i] = EscapeIdentifier(SnakeToTitleCase(field.Name), "go")
-	}
-	names = UniqueNames(names)
-
-	// write struct definition
 	fmt.Fprintf(g.buf, "// %s is a generated struct from proto message %s\n", typeName, msg.FullName)
 	fmt.Fprintf(g.buf, "type %s struct {\n", typeName)
-
-	for i, field := range fields {
-		goType, err := g.getGoType(field)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(g.buf, "\t%s %s `%s`\n", names[i], goType, g.getGoTag(field))
+	for _, field := range GetMessageFields(msg.Descriptor, g.registry) {
+		fmt.Fprintf(g.buf, "\t%s %s `%s`\n", EscapeIdentifier(SnakeToTitleCase(field.Name), "go"), g.getGoType(field), g.getGoTag(field))
 	}
+	fmt.Fprint(g.buf, "}\n")
+	fmt.Fprint(g.buf, "\n")
 
-	fmt.Fprint(g.buf, "}\n\n")
-
-	// write ToJSON function
-	g.writeGoToJSON(typeName)
-
-	// write FromJSON function
-	g.writeGoFromJSON(typeName)
-
-	// write ToYAML function
-	g.writeGoToYAML(typeName)
-
-	// write FromYAML function
-	g.writeGoFromYAML(typeName)
-
-	return nil
+	strings.NewReplacer("$T", typeName, "$H", FileHash(g.file.GetName())).WriteString(g.buf, goMethodsTemplate)
 }
 
-// getGoTag returns the struct tag for a FieldInfo. the omit option depends only on the kind of
-// field, never on its element type, so a scalar and a message are tagged alike:
+const goMethodsTemplate = `func (x *$T) ToJSON() ([]byte, error) {
+	return json.Marshal(x)
+}
+
+func (x *$T) FromJSON(data []byte) error {
+	*x = $T{}
+	return json.Unmarshal(data, x)
+}
+
+func (x *$T) ToYAML() ([]byte, error) {
+	return yaml.Marshal(x)
+}
+
+func (x *$T) FromYAML(data []byte) error {
+	*x = $T{}
+	return yaml.Unmarshal(data, x)
+}
+
+func (x *$T) ToTextProto() ([]byte, error) {
+	return _tp_$H{}.marshal(x)
+}
+
+func (x *$T) FromTextProto(data []byte) error {
+	*x = $T{}
+	return _tp_$H{}.unmarshal(data, x)
+}
+
+func (x *$T) ToFile(path string) error {
+	return _tp_$H{}.writeFile(path, x)
+}
+
+func (x *$T) FromFile(path string) error {
+	return _tp_$H{}.readFile(path, x)
+}
+
+`
+
+// getGoTag builds the json/yaml struct tags for field (omitzero for optional JSON, omitempty for optional YAML and collections)
 //
-//	| field kind         | json tag  | yaml tag  | left out when   |
-//	| ------------------ | --------- | --------- | --------------- |
-//	| plain singular     | (none)    | (none)    | never           |
-//	| optional singular  | omitzero  | omitempty | pointer is nil  |
-//	| repeated, map      | omitempty | omitempty | nil or length 0 |
+// field: field metadata
 //
-// a singular field is one that holds at most one value: neither repeated nor a map, whatever its
-// type. a plain singular field is declared with no label and has no "unset" state; an optional
-// singular field is declared `optional` and tracks presence. `optional` is only legal on a
-// singular field, so IsOptional alone identifies the second row
-//
-// fields declared `optional` in proto3 are generated as pointers, so a nil pointer is left out of
-// the encoded JSON/YAML while a pointer to the zero value is still written. the JSON tag uses
-// omitzero rather than omitempty: encoding/json/v2 defines omitempty by the encoded JSON value, so
-// it would also drop a pointer to "" (which encodes as an empty string) and lose the field's
-// presence. omitzero omits only the nil pointer. yaml's omitempty already treats a non-nil pointer
-// as non-empty
-//
-// repeated fields and maps are tagged omitempty: proto3 gives them no presence -- empty and absent
-// mean the same thing -- so leaving out an empty one is both safe and what canonical protobuf JSON
-// does. omitzero would not do here: it drops only a nil slice or map, and still writes an empty
-// non-nil one
-//
-// every other field -- a plain singular scalar or message -- gets no omit option and is always
-// written, zero value or not
-//
-// field: the FieldInfo to build the tag for
-//
-// the struct tag body, without the surrounding backquotes
+// tag: struct tag contents without surrounding backticks
 func (g *GoGenerator) getGoTag(field *FieldInfo) string {
 	if field.IsOptional {
-		return fmt.Sprintf(`json:"%s,omitzero" yaml:"%s,omitempty"`, field.ProtoName, field.ProtoName)
+		return fmt.Sprintf(`json:"%s,omitzero" yaml:"%s,omitempty"`, field.Name, field.Name)
 	}
 	if field.IsRepeated || field.IsMap {
-		return fmt.Sprintf(`json:"%s,omitempty" yaml:"%s,omitempty"`, field.ProtoName, field.ProtoName)
+		return fmt.Sprintf(`json:"%s,omitempty" yaml:"%s,omitempty"`, field.Name, field.Name)
 	}
-	return fmt.Sprintf(`json:"%s" yaml:"%s"`, field.ProtoName, field.ProtoName)
+	return fmt.Sprintf(`json:"%s" yaml:"%s"`, field.Name, field.Name)
 }
 
-// getGoType returns the Go type for a FieldInfo. a field declared `optional` in proto3 becomes a
-// pointer: an omit option alone cannot express presence, since it treats a field set to its zero
-// value exactly like an unset one
+// getGoType returns the Go type for field, handling maps, slices, messages, and optional pointers
 //
-// field: the FieldInfo to get the Go type for
+// field: field metadata
 //
-// goType: Go type as a string
-// err: unresolvable message reference
-func (g *GoGenerator) getGoType(field *FieldInfo) (string, error) {
-	base, err := g.getGoBaseType(field)
-	if err != nil {
-		return "", err
+// goType: Go type expression
+func (g *GoGenerator) getGoType(field *FieldInfo) string {
+	if field.IsMap {
+		return fmt.Sprintf("map[%s]%s", goScalarType(field.MapKeyType), g.goValueType(field.MapValueType, field.MessageType))
+	}
+	base := g.goValueType(field.Type, field.MessageType)
+	if field.IsRepeated {
+		return "[]" + base
 	}
 	if field.IsOptional {
-		return "*" + base, nil
+		return "*" + base
 	}
-	return base, nil
+	return base
 }
 
-// getGoBaseType returns the Go type a FieldInfo holds, ignoring optionality. handles primitives,
-// message types, slices, and maps
+// goValueType resolves a single scalar or message type to its Go spelling, qualifying foreign packages by alias
 //
-// field: the FieldInfo to get the Go type for
+// ft: protobuf field type enum
+// messageType: fully qualified proto message name (empty for scalars)
 //
-// goType: Go type as a string
-// err: unresolvable message reference
-func (g *GoGenerator) getGoBaseType(field *FieldInfo) (string, error) {
-	if field.IsMap {
-		valueType, err := g.getValueType(field.MapValueType, field.MessageType)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("map[%s]%s", GetTypeName(field.MapKeyType, "go"), valueType), nil
+// goType: Go type name
+func (g *GoGenerator) goValueType(ft descriptorpb.FieldDescriptorProto_Type, messageType string) string {
+	if ft != descriptorpb.FieldDescriptorProto_TYPE_MESSAGE {
+		return goScalarType(ft)
 	}
-
-	if field.IsRepeated {
-		baseType, err := g.getValueType(field.Type, field.MessageType)
-		if err != nil {
-			return "", err
-		}
-		return "[]" + baseType, nil
-	}
-
-	return g.getValueType(field.Type, field.MessageType)
+	return ResolveMessageName(g.registry, messageType, "go", g.aliases)
 }
 
-// getValueType returns the Go type for a single value. a message defined in another proto file is
-// qualified with the alias its package is imported under, since the generated code for that file
-// is a separate Go package
+// goScalarType maps a supported proto scalar type enum to its Go type name
 //
-// ft: the FieldType
-// messageType: fully qualified message type name (empty for primitives)
+// ft: protobuf scalar type enum
 //
-// name: Go type name
-// err: unresolvable message reference
-func (g *GoGenerator) getValueType(ft FieldType, messageType string) (string, error) {
-	if ft != FieldTypeMessage || messageType == "" {
-		return GetTypeName(ft, "go"), nil
+// goType: Go scalar type name
+func goScalarType(ft descriptorpb.FieldDescriptorProto_Type) string {
+	switch ft {
+	case descriptorpb.FieldDescriptorProto_TYPE_BOOL:
+		return "bool"
+	case descriptorpb.FieldDescriptorProto_TYPE_INT32, descriptorpb.FieldDescriptorProto_TYPE_SINT32, descriptorpb.FieldDescriptorProto_TYPE_SFIXED32:
+		return "int32"
+	case descriptorpb.FieldDescriptorProto_TYPE_INT64, descriptorpb.FieldDescriptorProto_TYPE_SINT64, descriptorpb.FieldDescriptorProto_TYPE_SFIXED64:
+		return "int64"
+	case descriptorpb.FieldDescriptorProto_TYPE_UINT32, descriptorpb.FieldDescriptorProto_TYPE_FIXED32:
+		return "uint32"
+	case descriptorpb.FieldDescriptorProto_TYPE_UINT64, descriptorpb.FieldDescriptorProto_TYPE_FIXED64:
+		return "uint64"
+	case descriptorpb.FieldDescriptorProto_TYPE_FLOAT:
+		return "float32"
+	case descriptorpb.FieldDescriptorProto_TYPE_DOUBLE:
+		return "float64"
+	default:
+		return "string"
 	}
-
-	ref, err := g.registry.Resolve(messageType)
-	if err != nil {
-		return "", err
-	}
-	name := EscapeIdentifier(ref.TypeName, "go")
-	if ref.File.GetName() == g.file.GetName() || g.samePackage[ref.File.GetName()] {
-		return name, nil
-	}
-	return g.aliases[ref.File.GetName()] + "." + name, nil
 }
 
-// goPackageOption splits a file's go_package option into the module path to import it by and the
-// package name to refer to it by. the option may name the package explicitly after a semicolon
-// ("example.com/gen/user;userpb"); otherwise the last path segment is the package name
+// goPackageOption splits a proto file's go_package option into its import path and Go package name
 //
-// f: the proto file descriptor
+// f: proto file descriptor
 //
-// importPath: the Go import path, or "" when the option is absent
-// pkgName: the Go package name, or "" when the option is absent
+// importPath: Go module import path, or empty string if unset
+// pkgName: Go package name, or empty string if unset
 func goPackageOption(f *descriptorpb.FileDescriptorProto) (string, string) {
 	option := f.GetOptions().GetGoPackage()
 	if option == "" {
 		return "", ""
 	}
-
 	if importPath, name, found := strings.Cut(option, ";"); found {
 		return importPath, name
 	}
 	return option, path.Base(option)
 }
 
-// goPackageName returns the Go package name for a proto file. the go_package option wins when
-// present; otherwise the proto package is sanitized into a legal Go identifier
+// goPackageName determines the sanitized Go package identifier for f from go_package or the proto package
 //
-// f: the proto file descriptor
+// f: proto file descriptor
 //
-// the Go package name, or "" when the file declares neither
+// pkgName: sanitized Go package name, or empty string if neither option nor package is set
 func goPackageName(f *descriptorpb.FileDescriptorProto) string {
 	if _, name := goPackageOption(f); name != "" {
 		return SanitizePackageName(name)
 	}
-	return SanitizePackageName(GetPackageName(f))
+	return SanitizePackageName(f.GetPackage())
 }
 
-// writeGoToJSON writes the ToJSON serialization function for a struct. marshals the struct to JSON and returns the result as a byte slice. function signature: func (x *TypeName) ToJSON() ([]byte, error)
-//
-// msgName: the generated type name
-func (g *GoGenerator) writeGoToJSON(msgName string) {
-	fmt.Fprintf(g.buf, "// ToJSON serializes %s to JSON.\n", msgName)
-	fmt.Fprintf(g.buf, "// it converts the struct to a JSON byte slice.\n")
-	fmt.Fprintf(g.buf, "// returns the JSON bytes and any marshaling error\n")
-	fmt.Fprintf(g.buf, "func (x *%s) ToJSON() ([]byte, error) {\n", msgName)
-	fmt.Fprintf(g.buf, "\treturn json.Marshal(x)\n")
-	fmt.Fprintf(g.buf, "}\n\n")
+const goFileHelpers = `var _tpRe_$H = regexp.MustCompile("#[^\\n]*|\"(?:\\\\.|[^\"\\\\])*\"|[{}:]|[^\\s{}:,;#]+")
+
+type _tp_$H struct{}
+
+func (h _tp_$H) marshal(v any) ([]byte, error) {
+	var b bytes.Buffer
+	h.writeMsg(&b, reflect.ValueOf(v).Elem(), 0)
+	return b.Bytes(), nil
 }
 
-// writeGoFromJSON writes the FromJSON deserialization function for a struct. unmarshals JSON data into the struct. function signature: func (x *TypeName) FromJSON(data []byte) error
-//
-// the receiver is zeroed first, so decoding is a full load rather than a patch. encoding/json/v2
-// leaves a field the document omits untouched and merges into an existing map, so without this a
-// second decode into the same value would keep the first one's scalars and accumulate map entries
-// -- while the C++, Python and TypeScript decoders all rebuild the whole message
-//
-// msgName: the generated type name
-func (g *GoGenerator) writeGoFromJSON(msgName string) {
-	fmt.Fprintf(g.buf, "// FromJSON deserializes %s from JSON.\n", msgName)
-	fmt.Fprintf(g.buf, "// it unmarshals the JSON byte slice into the struct, replacing any value it already held.\n")
-	fmt.Fprintf(g.buf, "// returns an error if unmarshaling fails\n")
-	fmt.Fprintf(g.buf, "func (x *%s) FromJSON(data []byte) error {\n", msgName)
-	fmt.Fprintf(g.buf, "\t*x = %s{}\n", msgName)
-	fmt.Fprintf(g.buf, "\treturn json.Unmarshal(data, x)\n")
-	fmt.Fprintf(g.buf, "}\n\n")
+func (h _tp_$H) writeMsg(b *bytes.Buffer, v reflect.Value, ind int) {
+	for i, t := 0, v.Type(); i < v.NumField(); i++ {
+		if name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ","); name != "" {
+			h.writeField(b, name, v.Field(i), ind)
+		}
+	}
 }
 
-// writeGoToYAML writes the ToYAML serialization function for a struct. marshals the struct to YAML and returns the result as a byte slice. function signature: func (x *TypeName) ToYAML() ([]byte, error)
-//
-// msgName: the generated type name
-func (g *GoGenerator) writeGoToYAML(msgName string) {
-	fmt.Fprintf(g.buf, "// ToYAML serializes %s to YAML.\n", msgName)
-	fmt.Fprintf(g.buf, "// it converts the struct to a YAML byte slice.\n")
-	fmt.Fprintf(g.buf, "// returns the YAML bytes and any marshaling error\n")
-	fmt.Fprintf(g.buf, "func (x *%s) ToYAML() ([]byte, error) {\n", msgName)
-	fmt.Fprintf(g.buf, "\treturn yaml.Marshal(x)\n")
-	fmt.Fprintf(g.buf, "}\n\n")
+func (h _tp_$H) writeField(b *bytes.Buffer, name string, v reflect.Value, ind int) {
+	pad := strings.Repeat("  ", ind)
+	switch v.Kind() {
+	case reflect.Pointer:
+		if !v.IsNil() {
+			h.writeField(b, name, v.Elem(), ind)
+		}
+	case reflect.Slice:
+		for i := range v.Len() {
+			h.writeField(b, name, v.Index(i), ind)
+		}
+	case reflect.Map:
+		for iter := v.MapRange(); iter.Next(); {
+			fmt.Fprintf(b, "%s%s {\n", pad, name)
+			h.writeField(b, "key", iter.Key(), ind+1)
+			h.writeField(b, "value", iter.Value(), ind+1)
+			fmt.Fprintf(b, "%s}\n", pad)
+		}
+	case reflect.Struct:
+		fmt.Fprintf(b, "%s%s {\n", pad, name)
+		h.writeMsg(b, v, ind+1)
+		fmt.Fprintf(b, "%s}\n", pad)
+	default:
+		raw, _ := json.Marshal(v.Interface())
+		fmt.Fprintf(b, "%s%s: %s\n", pad, name, raw)
+	}
 }
 
-// writeGoFromYAML writes the FromYAML deserialization function for a struct. unmarshals YAML data into the struct. function signature: func (x *TypeName) FromYAML(data []byte) error
-//
-// the receiver is zeroed first, for the same reason FromJSON does it: yaml.Unmarshal also leaves
-// an omitted field alone, so decoding twice into one value would otherwise merge the two documents
-//
-// msgName: the generated type name
-func (g *GoGenerator) writeGoFromYAML(msgName string) {
-	fmt.Fprintf(g.buf, "// FromYAML deserializes %s from YAML.\n", msgName)
-	fmt.Fprintf(g.buf, "// it unmarshals the YAML byte slice into the struct, replacing any value it already held.\n")
-	fmt.Fprintf(g.buf, "// returns an error if unmarshaling fails\n")
-	fmt.Fprintf(g.buf, "func (x *%s) FromYAML(data []byte) error {\n", msgName)
-	fmt.Fprintf(g.buf, "\t*x = %s{}\n", msgName)
-	fmt.Fprintf(g.buf, "\treturn yaml.Unmarshal(data, x)\n")
-	fmt.Fprintf(g.buf, "}\n\n")
+type _tpR_$H struct {
+	t []string
+	i int
 }
+
+func (r *_tpR_$H) peek() string {
+	if r.i < len(r.t) {
+		return r.t[r.i]
+	}
+	return ""
+}
+
+func (r *_tpR_$H) next() (string, error) {
+	if r.i >= len(r.t) {
+		return "", fmt.Errorf("unexpected EOF in textproto")
+	}
+	s := r.t[r.i]
+	r.i++
+	return s, nil
+}
+
+func (r *_tpR_$H) expect(want string) error {
+	if got, err := r.next(); err != nil || got != want {
+		return fmt.Errorf("expected %q, got %q", want, got)
+	}
+	return nil
+}
+
+func (r *_tpR_$H) skipVal() error {
+	tok, err := r.next()
+	if err != nil || tok != "{" {
+		return err
+	}
+	for d := 1; d > 0; {
+		t, err := r.next()
+		if err != nil {
+			return err
+		}
+		if t == "{" {
+			d++
+		} else if t == "}" {
+			d--
+		}
+	}
+	return nil
+}
+
+func (r *_tpR_$H) readMsg(v reflect.Value) error {
+	fields := make(map[string]int, v.NumField())
+	for i, t := 0, v.Type(); i < v.NumField(); i++ {
+		if name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ","); name != "" {
+			fields[name] = i
+		}
+	}
+	for r.i < len(r.t) && r.peek() != "}" {
+		k, _ := r.next()
+		if r.peek() == ":" {
+			r.i++
+		}
+		if idx, ok := fields[k]; ok {
+			if err := r.readField(v.Field(idx)); err != nil {
+				return err
+			}
+		} else if err := r.skipVal(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *_tpR_$H) readField(v reflect.Value) error {
+	switch v.Kind() {
+	case reflect.Pointer:
+		p := reflect.New(v.Type().Elem())
+		if err := r.readField(p.Elem()); err != nil {
+			return err
+		}
+		v.Set(p)
+	case reflect.Slice:
+		e := reflect.New(v.Type().Elem()).Elem()
+		if err := r.readField(e); err != nil {
+			return err
+		}
+		v.Set(reflect.Append(v, e))
+	case reflect.Map:
+		if v.IsNil() {
+			v.Set(reflect.MakeMap(v.Type()))
+		}
+		if err := r.expect("{"); err != nil {
+			return err
+		}
+		mk, mv := reflect.New(v.Type().Key()).Elem(), reflect.New(v.Type().Elem()).Elem()
+		for r.i < len(r.t) && r.peek() != "}" {
+			k, _ := r.next()
+			if r.peek() == ":" {
+				r.i++
+			}
+			switch k {
+			case "key":
+				if err := r.readField(mk); err != nil {
+					return err
+				}
+			case "value":
+				if err := r.readField(mv); err != nil {
+					return err
+				}
+			default:
+				if err := r.skipVal(); err != nil {
+					return err
+				}
+			}
+		}
+		if err := r.expect("}"); err != nil {
+			return err
+		}
+		v.SetMapIndex(mk, mv)
+	case reflect.Struct:
+		if err := r.expect("{"); err != nil {
+			return err
+		}
+		if err := r.readMsg(v); err != nil {
+			return err
+		}
+		return r.expect("}")
+	default:
+		tok, err := r.next()
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal([]byte(tok), v.Addr().Interface())
+	}
+	return nil
+}
+
+func (_tp_$H) unmarshal(data []byte, v any) error {
+	var toks []string
+	for _, t := range _tpRe_$H.FindAllString(string(data), -1) {
+		if t[0] != '#' {
+			toks = append(toks, t)
+		}
+	}
+	r := &_tpR_$H{t: toks}
+	if err := r.readMsg(reflect.ValueOf(v).Elem()); err != nil {
+		return err
+	}
+	if r.i < len(r.t) {
+		return fmt.Errorf("unexpected trailing token %q", r.t[r.i])
+	}
+	return nil
+}
+
+func (_tp_$H) writeFile(path string, v interface{ ToJSON() ([]byte, error); ToYAML() ([]byte, error); ToTextProto() ([]byte, error) }) error {
+	fn := map[string]func() ([]byte, error){".json": v.ToJSON, ".yaml": v.ToYAML, ".yml": v.ToYAML, ".txtpb": v.ToTextProto, ".textproto": v.ToTextProto}[strings.ToLower(filepath.Ext(path))]
+	if fn == nil {
+		return fmt.Errorf("unsupported file extension: %s", filepath.Ext(path))
+	}
+	data, err := fn()
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0644)
+}
+
+func (_tp_$H) readFile(path string, v interface{ FromJSON([]byte) error; FromYAML([]byte) error; FromTextProto([]byte) error }) error {
+	fn := map[string]func([]byte) error{".json": v.FromJSON, ".yaml": v.FromYAML, ".yml": v.FromYAML, ".txtpb": v.FromTextProto, ".textproto": v.FromTextProto}[strings.ToLower(filepath.Ext(path))]
+	if fn == nil {
+		return fmt.Errorf("unsupported file extension: %s", filepath.Ext(path))
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return fn(data)
+}
+`

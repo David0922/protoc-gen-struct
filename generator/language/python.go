@@ -3,91 +3,86 @@ package language
 import (
 	"bytes"
 	"fmt"
+	"path"
+	"regexp"
 	"strings"
 
 	"google.golang.org/protobuf/types/descriptorpb"
 )
 
-// PythonGenerator generates Python code from proto files
-// it produces dataclass definitions with JSON/YAML serialization helpers
+var pythonIdentRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// PythonGenerator generates Python dataclasses with JSON, YAML, textproto, and file I/O helpers
 type PythonGenerator struct {
 	registry *TypeRegistry
 	buf      *bytes.Buffer
-
-	// per-file state, reset at the start of every Generate call
-	file    *descriptorpb.FileDescriptorProto
-	aliases map[string]string // proto file name -> the alias its module is imported under
+	file     *descriptorpb.FileDescriptorProto
+	aliases  map[string]string
 }
 
-// NewPythonGenerator creates a new Python code generator. takes a TypeRegistry for message type resolution
+// NewPythonGenerator creates a PythonGenerator backed by registry
 //
-// registry: TypeRegistry for type resolution
+// registry: TypeRegistry for resolving message references
 //
-// configured PythonGenerator ready to generate Python code
+// gen: configured Python Generator
 func NewPythonGenerator(registry *TypeRegistry) Generator {
-	return &PythonGenerator{
-		registry: registry,
-		buf:      &bytes.Buffer{},
-	}
+	return &PythonGenerator{registry: registry, buf: &bytes.Buffer{}}
 }
 
-// Generate generates Python code for a single proto file. produces dataclass definitions with JSON/YAML serialization functions
+// Generate renders Python source code for file, including imports, dataclasses, serialization/file methods, and textproto helpers
 //
-// file: the FileDescriptorProto to generate code for
+// side effects:
+// - resets g.buf and updates per-file generator state (g.file, g.aliases)
 //
-// code: the generated Python code
-// err: generation errors or nil
+// file: proto file descriptor to generate Python code for
+//
+// code: generated Python module source
+//
+// error: external file resolution or invalid Python module path
 func (g *PythonGenerator) Generate(file *descriptorpb.FileDescriptorProto) (string, error) {
 	g.buf.Reset()
 	g.file = file
 
 	messages := CollectMessages(file)
+	if len(messages) == 0 {
+		return "", nil
+	}
 
 	externals, err := ExternalFiles(messages, file, g.registry)
 	if err != nil {
 		return "", err
 	}
 
-	// an alias must not shadow a keyword, one of the names the module imports for itself, or a
-	// class declared here
-	reserved := ReservedSet("python")
-	for _, name := range []string{"Any", "Dict", "List"} {
-		reserved[name] = true
-	}
+	extra := []string{"Any", "Dict", "List"}
 	for _, msg := range messages {
-		reserved[g.localName(msg)] = true
+		extra = append(extra, EscapeIdentifier(msg.TypeName, "python"))
 	}
-	g.aliases = AssignAliases(externals, reserved, func(f *descriptorpb.FileDescriptorProto) string {
-		return GetFileBaseName(f.GetName())
+	g.aliases = AssignAliases(externals, "python", extra, func(f *descriptorpb.FileDescriptorProto) string {
+		return ProtoFileStem(path.Base(f.GetName()))
 	})
 
 	if err := g.writePythonImports(externals); err != nil {
 		return "", err
 	}
-
 	for _, msg := range messages {
-		if err := g.generatePythonMessage(msg); err != nil {
-			return "", err
-		}
+		g.generatePythonMessage(msg)
 	}
-
+	g.buf.WriteString(pythonFileHelpers)
 	return g.buf.String(), nil
 }
 
-// writePythonImports writes the import block for Python. includes the dataclass, serialization
-// and typing imports, plus one module import per proto file whose types are referenced
+// writePythonImports writes standard, serialization, typing, and cross-file module imports
 //
-// externals: the referenced foreign files
+// side effects:
+// - writes import statements to g.buf
 //
-// err: a referenced file whose path cannot be spelled as a Python module
+// externals: foreign proto files whose generated modules must be imported
+//
+// error: imported proto path contains a segment that is not a valid Python identifier
 func (g *PythonGenerator) writePythonImports(externals []*descriptorpb.FileDescriptorProto) error {
-	// postpone annotation evaluation so a dataclass may reference a class declared later in the
-	// file. protoc emits messages in declaration order, so forward references are common
-	fmt.Fprint(g.buf, "from __future__ import annotations\n\n")
-	fmt.Fprint(g.buf, "from dataclasses import dataclass, field\n")
-	fmt.Fprint(g.buf, "import json\n")
-	fmt.Fprint(g.buf, "import yaml\n")
-	fmt.Fprint(g.buf, "from typing import Any, Dict, List\n")
+	for _, line := range []string{"from __future__ import annotations", "", "from dataclasses import dataclass, field", "import json", "from pathlib import Path as _Path", "import re as _re", "import yaml", "from typing import Any, Dict, List"} {
+		fmt.Fprintln(g.buf, line)
+	}
 
 	if len(externals) > 0 {
 		fmt.Fprint(g.buf, "\n")
@@ -99,486 +94,382 @@ func (g *PythonGenerator) writePythonImports(externals []*descriptorpb.FileDescr
 			fmt.Fprintf(g.buf, "import %s as %s\n", module, g.aliases[ext.GetName()])
 		}
 	}
-
 	fmt.Fprint(g.buf, "\n")
-
 	return nil
 }
 
-// pythonModulePath converts a proto file name into the dotted module path its generated module
-// is importable by, relative to the output root. "a/b/common.proto" becomes "a.b.common"
+// pythonModulePath converts a proto file path into a dotted Python module path and validates every segment is a Python identifier
 //
-// a path segment that is not a valid Python identifier -- "my-pkg" is the usual case -- produces
-// a module no import statement can name, so it is reported rather than emitted as a syntax error
+// name: proto file path
 //
-// name: the proto file name
+// module: dotted Python module path
 //
-// module: the dotted module path
-// err: a path segment that cannot appear in an import statement
+// error: path segment is not a valid Python identifier or is a Python keyword
 func pythonModulePath(name string) (string, error) {
 	segments := strings.Split(ProtoFileStem(name), "/")
-	for _, segment := range segments {
-		if !isPythonIdentifier(segment) {
-			return "", fmt.Errorf("path segment %q is not a valid Python module name; rename the directory or file so every segment is a Python identifier", segment)
+	for _, seg := range segments {
+		if !pythonIdentRe.MatchString(seg) || pythonKeywords[seg] {
+			return "", fmt.Errorf("path segment %q is not a valid Python module name", seg)
 		}
 	}
 	return strings.Join(segments, "."), nil
 }
 
-// isPythonIdentifier reports whether a string can be used as a Python identifier. only ASCII is
-// accepted, which is what proto paths use in practice
+// generatePythonMessage emits a Python dataclass and all its dict/JSON/YAML/textproto/file methods for msg
 //
-// s: the string to check
+// side effects:
+// - writes class definition and methods to g.buf
 //
-// true when s is a usable identifier
-func isPythonIdentifier(s string) bool {
-	if s == "" || reservedWords["python"][s] {
-		return false
-	}
-	for i, c := range s {
-		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-		isDigit := c >= '0' && c <= '9'
-		if isLetter || c == '_' || (isDigit && i > 0) {
-			continue
-		}
-		return false
-	}
-	return true
-}
-
-// generatePythonMessage generates a Python dataclass and its serialization functions for a
-// message. handles nested messages and generates JSON/YAML serialization helpers
-//
-// msg: the message to generate code for
-//
-// err: generation errors or nil
-func (g *PythonGenerator) generatePythonMessage(msg *MessageRef) error {
-	fields, err := GetMessageFields(msg.Descriptor, g.registry)
-	if err != nil {
-		return err
-	}
-
-	typeName := g.localName(msg)
-	names := g.attributeNames(fields)
-
-	// write dataclass definition
-	fmt.Fprintf(g.buf, "@dataclass\n")
-	fmt.Fprintf(g.buf, "class %s:\n", typeName)
-	fmt.Fprintf(g.buf, "    \"\"\"generated from proto message %s.\"\"\"\n\n", msg.FullName)
-
-	// every field gets a default. proto3 has no required fields, and the other generators leave an
-	// unset optional out of the encoded output entirely, so a dataclass whose fields were
-	// positional could not be constructed from their JSON at all. defaulting all of them also
-	// keeps dataclass field ordering legal, which forbids a defaulted field before a bare one
-	for i, field := range fields {
-		pyType, err := g.getPythonType(field)
-		if err != nil {
-			return err
-		}
-		defaultValue, err := g.getPythonDefault(field)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(g.buf, "    %s: %s = %s\n", names[i], pyType, defaultValue)
-	}
-
-	fmt.Fprint(g.buf, "\n")
-
-	// a message with no fields still gets the full set of helpers, so that every generated class
-	// answers to the same interface
-	if err := g.writePythonToDict(typeName, fields, names); err != nil {
-		return err
-	}
-	if err := g.writePythonFromDict(typeName, fields, names); err != nil {
-		return err
-	}
-
-	g.writePythonToJSON(typeName)
-	g.writePythonFromJSON(typeName)
-	g.writePythonToYAML(typeName)
-	g.writePythonFromYAML(typeName)
-
-	return nil
-}
-
-// localName returns the name a message is declared under in this module, escaped so it cannot be
-// a Python keyword
-//
-// msg: the message to name
-//
-// the class name
-func (g *PythonGenerator) localName(msg *MessageRef) string {
-	return EscapeIdentifier(msg.TypeName, "python")
-}
-
-// attributeNames returns the attribute name for each field. a proto field called "from" or
-// "class" would otherwise produce a class body that does not parse, and one called "field" would
-// shadow dataclasses.field in a later default_factory expression
-//
-// fields: the message fields, in declaration order
-//
-// the attribute names, in the same order
-func (g *PythonGenerator) attributeNames(fields []*FieldInfo) []string {
+// msg: message reference to emit
+func (g *PythonGenerator) generatePythonMessage(msg *MessageRef) {
+	fields := GetMessageFields(msg.Descriptor, g.registry)
+	typeName := EscapeIdentifier(msg.TypeName, "python")
 	names := make([]string, len(fields))
 	for i, field := range fields {
 		names[i] = EscapeIdentifier(field.Name, "python")
 	}
-	return UniqueNames(names)
+
+	fmt.Fprint(g.buf, "@dataclass\n")
+	fmt.Fprintf(g.buf, "class %s:\n", typeName)
+	fmt.Fprintf(g.buf, "    \"\"\"generated from proto message %s.\"\"\"\n", msg.FullName)
+	fmt.Fprint(g.buf, "\n")
+
+	for i, field := range fields {
+		fmt.Fprintf(g.buf, "    %s: %s = %s\n", names[i], g.getPythonType(field), g.getPythonDefault(field))
+	}
+	fmt.Fprint(g.buf, "\n")
+
+	g.writePythonToDict(fields, names)
+	g.writePythonFromDict(typeName, fields, names)
+	schema := TextProtoSchema(fields, g.registry, "python", g.aliases)
+	strings.NewReplacer("$T", typeName, "$S", schema).WriteString(g.buf, pythonMethodsTemplate)
 }
 
-// getPythonType returns the Python type annotation for a FieldInfo. a field declared `optional`
-// in proto3 is annotated `X | None`, so an unset field is distinguishable from one set to its
-// zero value. the `from __future__ import annotations` header keeps the union syntax usable on
-// interpreters older than 3.10, where it is not valid at runtime
+// getPythonType returns the Python type annotation for field (scalar, message, List, Dict, or "| None" for optional)
 //
-// field: the FieldInfo to get the Python type for
+// field: field metadata
 //
-// annotation: Python type annotation as a string
-// err: unresolvable message reference
-func (g *PythonGenerator) getPythonType(field *FieldInfo) (string, error) {
-	base, err := g.getPythonBaseType(field)
-	if err != nil {
-		return "", err
+// pyType: Python type annotation string
+func (g *PythonGenerator) getPythonType(field *FieldInfo) string {
+	valType := func(ft descriptorpb.FieldDescriptorProto_Type) string {
+		if ft != descriptorpb.FieldDescriptorProto_TYPE_MESSAGE {
+			return pythonScalarType(ft)
+		}
+		return ResolveMessageName(g.registry, field.MessageType, "python", g.aliases)
+	}
+	if field.IsMap {
+		return fmt.Sprintf("Dict[%s, %s]", pythonScalarType(field.MapKeyType), valType(field.MapValueType))
+	}
+	base := valType(field.Type)
+	if field.IsRepeated {
+		return fmt.Sprintf("List[%s]", base)
 	}
 	if field.IsOptional {
-		return base + " | None", nil
+		return base + " | None"
 	}
-	return base, nil
+	return base
 }
 
-// getPythonBaseType returns the Python type annotation a FieldInfo holds, ignoring optionality.
-// handles primitives, message types, lists, and maps
+// pythonScalarType maps a supported proto scalar type enum to its Python type name
 //
-// field: the FieldInfo to get the Python type for
+// ft: protobuf scalar type enum
 //
-// annotation: Python type annotation as a string
-// err: unresolvable message reference
-func (g *PythonGenerator) getPythonBaseType(field *FieldInfo) (string, error) {
-	if field.IsMap {
-		valueType, err := g.getPythonValueType(field.MapValueType, field.MessageType)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("Dict[%s, %s]", GetTypeName(field.MapKeyType, "python"), valueType), nil
+// pyType: Python scalar type name
+func pythonScalarType(ft descriptorpb.FieldDescriptorProto_Type) string {
+	switch ft {
+	case descriptorpb.FieldDescriptorProto_TYPE_BOOL:
+		return "bool"
+	case descriptorpb.FieldDescriptorProto_TYPE_FLOAT, descriptorpb.FieldDescriptorProto_TYPE_DOUBLE:
+		return "float"
+	case descriptorpb.FieldDescriptorProto_TYPE_STRING:
+		return "str"
+	default:
+		return "int"
 	}
-
-	if field.IsRepeated {
-		baseType, err := g.getPythonValueType(field.Type, field.MessageType)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("List[%s]", baseType), nil
-	}
-
-	return g.getPythonValueType(field.Type, field.MessageType)
 }
 
-// getPythonValueType returns the Python type for a single value. a message defined in another
-// proto file is qualified with the alias its module is imported under
+// getPythonDefault returns the dataclass default or default_factory expression for field
 //
-// ft: the FieldType
-// messageType: fully qualified message type name (empty for primitives)
+// field: field metadata
 //
-// name: Python type name
-// err: unresolvable message reference
-func (g *PythonGenerator) getPythonValueType(ft FieldType, messageType string) (string, error) {
-	if ft != FieldTypeMessage || messageType == "" {
-		return GetTypeName(ft, "python"), nil
-	}
-	return g.messageName(messageType)
-}
-
-// messageName returns the expression the generated module uses to name a message class, which is
-// also the expression its from_dict classmethod is called on
-//
-// messageType: fully qualified message type name
-//
-// name: the class expression, e.g. "Outer_Inner" or "common.Address"
-// err: unresolvable message reference
-func (g *PythonGenerator) messageName(messageType string) (string, error) {
-	ref, err := g.registry.Resolve(messageType)
-	if err != nil {
-		return "", err
-	}
-	if ref.File.GetName() == g.file.GetName() {
-		return g.localName(ref), nil
-	}
-	return g.aliases[ref.File.GetName()] + "." + g.localName(ref), nil
-}
-
-// getPythonDefault returns the default value expression for a field. mutable containers and
-// message instances have to go through default_factory, since a dataclass rejects a mutable
-// default shared between instances
-//
-// the factory is always a lambda rather than the bare callable, because a class body is looked
-// up before the enclosing module: a field named "dict" would bind that name to a dataclasses.Field
-// object, and a later `default_factory=dict` would then resolve to it rather than the builtin. a
-// lambda body is a function scope, which skips the class namespace entirely, so no field name can
-// shadow what the factory names -- builtin, sibling class, or imported module alias alike
-//
-// field: the FieldInfo to get the default for
-//
-// expr: the default value expression
-// err: unresolvable message reference
-func (g *PythonGenerator) getPythonDefault(field *FieldInfo) (string, error) {
+// expr: Python default value expression
+func (g *PythonGenerator) getPythonDefault(field *FieldInfo) string {
 	switch {
 	case field.IsOptional:
-		return "None", nil
+		return "None"
 	case field.IsMap:
-		return "field(default_factory=lambda: {})", nil
+		return "field(default_factory=lambda: {})"
 	case field.IsRepeated:
-		return "field(default_factory=lambda: [])", nil
-	case field.Type == FieldTypeMessage:
-		// the lambda also defers the class lookup to instantiation time, so a class named here need
-		// only exist by the time the dataclass is constructed
-		name, err := g.messageName(field.MessageType)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("field(default_factory=lambda: %s())", name), nil
+		return "field(default_factory=lambda: [])"
+	case field.Type == descriptorpb.FieldDescriptorProto_TYPE_MESSAGE:
+		return fmt.Sprintf("field(default_factory=lambda: %s())", ResolveMessageName(g.registry, field.MessageType, "python", g.aliases))
 	default:
-		return GetZeroValue(field.Type, "python"), nil
+		return GetZeroValue(field.Type, "python")
 	}
 }
 
-// writePythonToDict writes the to_dict function for a dataclass. this is what makes nesting work:
-// json.dumps and yaml.dump cannot encode a dataclass instance, so every message-typed field is
-// converted to a plain dict on the way out
+// writePythonToDict writes the to_dict method converting a dataclass and nested messages into a plain dict
 //
-// msgName: the generated class name
-// fields: the message fields to serialize
-// names: the attribute name of each field
+// side effects:
+// - writes to_dict method to g.buf
 //
-// err: unresolvable message reference
-func (g *PythonGenerator) writePythonToDict(msgName string, fields []*FieldInfo, names []string) error {
-	fmt.Fprintf(g.buf, "    def to_dict(self) -> Dict[str, Any]:\n")
-	fmt.Fprintf(g.buf, "        \"\"\"convert to a plain dict.\n")
-	fmt.Fprintf(g.buf, "        nested messages are converted recursively, and an unset optional field is left out.\n")
-	fmt.Fprintf(g.buf, "        returns the dict representation of this %s\n", msgName)
-	fmt.Fprintf(g.buf, "        \"\"\"\n")
-	fmt.Fprintf(g.buf, "        data: Dict[str, Any] = {}\n")
-
+// fields: message fields
+// names: escaped Python attribute names corresponding to fields
+func (g *PythonGenerator) writePythonToDict(fields []*FieldInfo, names []string) {
+	fmt.Fprint(g.buf, "    def to_dict(self) -> Dict[str, Any]:\n")
+	fmt.Fprint(g.buf, "        data: Dict[str, Any] = {}\n")
 	for i, field := range fields {
 		indent := "        "
 		if field.IsOptional {
-			// an unset optional field is skipped rather than written as null, matching what the
-			// other generators emit
 			fmt.Fprintf(g.buf, "        if self.%s is not None:\n", names[i])
 			indent = "            "
 		}
-
-		value, err := g.pythonEncodeExpr(field, names[i])
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(g.buf, "%sdata[\"%s\"] = %s\n", indent, field.ProtoName, value)
+		fmt.Fprintf(g.buf, "%sdata[%q] = %s\n", indent, field.Name, g.pythonEncodeExpr(field, names[i]))
 	}
-
-	fmt.Fprintf(g.buf, "        return data\n\n")
-
-	return nil
+	fmt.Fprint(g.buf, "        return data\n")
+	fmt.Fprint(g.buf, "\n")
 }
 
-// pythonEncodeExpr returns the expression converting one field of self into its dict form
+// pythonEncodeExpr builds the Python expression encoding attribute name into a JSON/YAML-safe value
 //
-// field: the field to encode
-// name: the attribute the field is stored under
+// field: field metadata
+// name: escaped Python attribute name on self
 //
-// expr: the encoding expression
-// err: unresolvable message reference
-func (g *PythonGenerator) pythonEncodeExpr(field *FieldInfo, name string) (string, error) {
+// expr: Python expression
+func (g *PythonGenerator) pythonEncodeExpr(field *FieldInfo, name string) string {
 	self := "self." + name
-
 	if field.IsMap {
-		if field.MapValueType != FieldTypeMessage {
-			return fmt.Sprintf("dict(%s)", self), nil
+		if field.MapValueType != descriptorpb.FieldDescriptorProto_TYPE_MESSAGE {
+			return fmt.Sprintf("dict(%s)", self)
 		}
-		return fmt.Sprintf("{key: value.to_dict() for key, value in %s.items()}", self), nil
+		return fmt.Sprintf("{key: value.to_dict() for key, value in %s.items()}", self)
 	}
-
 	if field.IsRepeated {
-		if field.Type != FieldTypeMessage {
-			return fmt.Sprintf("list(%s)", self), nil
+		if field.Type != descriptorpb.FieldDescriptorProto_TYPE_MESSAGE {
+			return fmt.Sprintf("list(%s)", self)
 		}
-		return fmt.Sprintf("[item.to_dict() for item in %s]", self), nil
+		return fmt.Sprintf("[item.to_dict() for item in %s]", self)
 	}
-
-	if field.Type == FieldTypeMessage {
-		return self + ".to_dict()", nil
+	if field.Type == descriptorpb.FieldDescriptorProto_TYPE_MESSAGE {
+		return self + ".to_dict()"
 	}
-	return self, nil
+	return self
 }
 
-// writePythonFromDict writes the from_dict classmethod for a dataclass. it rebuilds nested
-// messages as their own class rather than leaving them as the plain dicts json.loads produced
+// writePythonFromDict writes the from_dict classmethod reconstructing msgName and nested messages from a dict
 //
-// msgName: the generated class name
-// fields: the message fields to deserialize
-// names: the attribute name of each field
+// side effects:
+// - writes from_dict method to g.buf
 //
-// err: unresolvable message reference
-func (g *PythonGenerator) writePythonFromDict(msgName string, fields []*FieldInfo, names []string) error {
-	fmt.Fprintf(g.buf, "    @classmethod\n")
-	// the parameter admits None because the body does: an empty document decodes to one, and the
-	// nested calls pass a dict lookup straight through
+// msgName: escaped Python class name
+// fields: message fields
+// names: escaped Python attribute names corresponding to fields
+func (g *PythonGenerator) writePythonFromDict(msgName string, fields []*FieldInfo, names []string) {
+	fmt.Fprint(g.buf, "    @classmethod\n")
 	fmt.Fprintf(g.buf, "    def from_dict(cls, data: Dict[str, Any] | None) -> '%s':\n", msgName)
-	fmt.Fprintf(g.buf, "        \"\"\"build a %s from a plain dict.\n", msgName)
-	fmt.Fprintf(g.buf, "        nested messages are rebuilt recursively, and a missing field takes its default.\n")
-	fmt.Fprintf(g.buf, "        a data of None builds a %s with every field defaulted.\n", msgName)
-	fmt.Fprintf(g.buf, "        returns a new %s instance\n", msgName)
-	fmt.Fprintf(g.buf, "        \"\"\"\n")
-	// an empty YAML document loads as None, and a JSON "null" likewise, both of which are ordinary
-	// inputs for a config-shaped message. treat them as "everything defaulted"
-	fmt.Fprintf(g.buf, "        data = data or {}\n")
-
+	fmt.Fprint(g.buf, "        data = data or {}\n")
 	if len(fields) == 0 {
-		fmt.Fprintf(g.buf, "        return cls()\n\n")
-		return nil
+		fmt.Fprint(g.buf, "        return cls()\n")
+		fmt.Fprint(g.buf, "\n")
+		return
 	}
-
-	fmt.Fprintf(g.buf, "        return cls(\n")
+	fmt.Fprint(g.buf, "        return cls(\n")
 	for i, field := range fields {
-		value, err := g.pythonDecodeExpr(field)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(g.buf, "            %s=%s,\n", names[i], value)
+		fmt.Fprintf(g.buf, "            %s=%s,\n", names[i], g.pythonDecodeExpr(field))
 	}
-	fmt.Fprintf(g.buf, "        )\n\n")
-
-	return nil
+	fmt.Fprint(g.buf, "        )\n")
+	fmt.Fprint(g.buf, "\n")
 }
 
-// pythonMapKeyExpr returns the expression normalizing a decoded map key back to the map's key
-// type. JSON object keys are always strings, so an integer-keyed map read back from JSON would
-// otherwise come out keyed by str -- not the declared type, and not equal to the key it went in
-// under. YAML keeps the integer, so the conversion has to cope with either
+// pythonDecodeExpr builds the Python expression decoding field from the local data dict in from_dict
 //
-// field: the map field
-// key: the expression holding the decoded key
+// field: field metadata
 //
-// the key expression, coerced when the declared key type is not a string
-func pythonMapKeyExpr(field *FieldInfo, key string) string {
-	if field.MapKeyType == FieldTypeString {
+// expr: Python decoding expression
+func (g *PythonGenerator) pythonDecodeExpr(field *FieldInfo) string {
+	key := fmt.Sprintf("data.get(%q)", field.Name)
+	msgName := ""
+	if field.MessageType != "" {
+		msgName = ResolveMessageName(g.registry, field.MessageType, "python", g.aliases)
+	}
+	if field.IsMap {
+		mapKey := "key"
+		if field.MapKeyType != descriptorpb.FieldDescriptorProto_TYPE_STRING {
+			mapKey = "int(key)"
+		}
+		if msgName == "" {
+			return fmt.Sprintf("{%s: value for key, value in (%s or {}).items()}", mapKey, key)
+		}
+		return fmt.Sprintf("{%s: %s.from_dict(value) for key, value in (%s or {}).items()}", mapKey, msgName, key)
+	}
+	if field.IsRepeated {
+		if msgName == "" {
+			return fmt.Sprintf("list(%s or [])", key)
+		}
+		return fmt.Sprintf("[%s.from_dict(item) for item in (%s or [])]", msgName, key)
+	}
+	if msgName != "" {
+		if field.IsOptional {
+			return fmt.Sprintf("%s.from_dict(%s) if %s is not None else None", msgName, key, key)
+		}
+		return fmt.Sprintf("%s.from_dict(%s) if %s is not None else %s()", msgName, key, key, msgName)
+	}
+	if field.IsOptional {
 		return key
 	}
-	return fmt.Sprintf("int(%s)", key)
+	return fmt.Sprintf("%s if %s is not None else %s", key, key, GetZeroValue(field.Type, "python"))
 }
 
-// pythonDecodeExpr returns the expression rebuilding one field from the dict passed to from_dict
-//
-// field: the field to decode
-//
-// expr: the decoding expression
-// err: unresolvable message reference
-func (g *PythonGenerator) pythonDecodeExpr(field *FieldInfo) (string, error) {
-	key := fmt.Sprintf("data.get(%q)", field.ProtoName)
+const pythonMethodsTemplate = `    def to_json(self) -> str:
+        return json.dumps(self.to_dict())
 
-	if field.IsMap {
-		mapKey := pythonMapKeyExpr(field, "key")
-		if field.MapValueType != FieldTypeMessage {
-			return fmt.Sprintf("{%s: value for key, value in (%s or {}).items()}", mapKey, key), nil
-		}
-		name, err := g.messageName(field.MessageType)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("{%s: %s.from_dict(value) for key, value in (%s or {}).items()}", mapKey, name, key), nil
-	}
+    @classmethod
+    def from_json(cls, data: str) -> '$T':
+        parsed: Dict[str, Any] | None = json.loads(data)
+        return cls.from_dict(parsed)
 
-	if field.IsRepeated {
-		if field.Type != FieldTypeMessage {
-			return fmt.Sprintf("list(%s or [])", key), nil
-		}
-		name, err := g.messageName(field.MessageType)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("[%s.from_dict(item) for item in (%s or [])]", name, key), nil
-	}
+    def to_yaml(self) -> str:
+        result: str = yaml.safe_dump(self.to_dict())
+        return result
 
-	if field.Type == FieldTypeMessage {
-		name, err := g.messageName(field.MessageType)
-		if err != nil {
-			return "", err
-		}
-		// an absent optional message stays None; an absent required one takes its zero value, the
-		// same way the Go and C++ structs start out
-		if field.IsOptional {
-			return fmt.Sprintf("%s.from_dict(%s) if %s is not None else None", name, key, key), nil
-		}
-		return fmt.Sprintf("%s.from_dict(%s) if %s is not None else %s()", name, key, key, name), nil
-	}
+    @classmethod
+    def from_yaml(cls, data: str) -> '$T':
+        parsed: Dict[str, Any] | None = yaml.safe_load(data)
+        return cls.from_dict(parsed)
 
-	if field.IsOptional {
-		return key, nil
-	}
-	// a key that is present but explicitly null is not the same as an absent one: data.get returns
-	// the null, which would land on a field annotated int or str. an empty YAML value ("age:") is
-	// exactly this, so both cases take the zero value, the way every other generator does
-	return fmt.Sprintf("%s if %s is not None else %s", key, key, GetZeroValue(field.Type, "python")), nil
-}
+    @classmethod
+    def _tp_schema(cls) -> Dict[str, Any]:
+        return {$S}
 
-// writePythonToJSON writes the to_json function for a dataclass. converts the dataclass to JSON and returns it as a string. function signature: def to_json(self) -> str:
-//
-// msgName: the generated class name
-func (g *PythonGenerator) writePythonToJSON(msgName string) {
-	fmt.Fprintf(g.buf, "    def to_json(self) -> str:\n")
-	fmt.Fprintf(g.buf, "        \"\"\"serialize to JSON string.\n")
-	fmt.Fprintf(g.buf, "        returns the JSON string representation of this %s.\n", msgName)
-	fmt.Fprintf(g.buf, "        raises TypeError if serialization fails\n")
-	fmt.Fprintf(g.buf, "        \"\"\"\n")
-	fmt.Fprintf(g.buf, "        return json.dumps(self.to_dict())\n\n")
-}
+    def to_textproto(self) -> str:
+        return _tp_dump(self.to_dict(), self._tp_schema())
 
-// writePythonFromJSON writes the from_json classmethod for a dataclass. creates a new instance from JSON data. function signature: @classmethod def from_json(cls, data: str) -> 'ClassName':
-//
-// msgName: the generated class name
-func (g *PythonGenerator) writePythonFromJSON(msgName string) {
-	fmt.Fprintf(g.buf, "    @classmethod\n")
-	fmt.Fprintf(g.buf, "    def from_json(cls, data: str) -> '%s':\n", msgName)
-	fmt.Fprintf(g.buf, "        \"\"\"deserialize from JSON string.\n")
-	fmt.Fprintf(g.buf, "        takes a JSON string and returns a new %s instance.\n", msgName)
-	fmt.Fprintf(g.buf, "        raises json.JSONDecodeError if the JSON is invalid\n")
-	fmt.Fprintf(g.buf, "        \"\"\"\n")
-	// json.loads is typed Any, which would satisfy from_dict without any check at all. binding
-	// through the same annotated local from_yaml uses declares what a document may actually be
-	fmt.Fprintf(g.buf, "        parsed: Dict[str, Any] | None = json.loads(data)\n")
-	fmt.Fprintf(g.buf, "        return cls.from_dict(parsed)\n\n")
-}
+    @classmethod
+    def from_textproto(cls, data: str) -> '$T':
+        return cls.from_dict(_tp_load(data, cls._tp_schema()))
 
-// writePythonToYAML writes the to_yaml function for a dataclass. converts the dataclass to YAML and returns it as a string. function signature: def to_yaml(self) -> str:
-//
-// msgName: the generated class name
-func (g *PythonGenerator) writePythonToYAML(msgName string) {
-	fmt.Fprintf(g.buf, "    def to_yaml(self) -> str:\n")
-	fmt.Fprintf(g.buf, "        \"\"\"serialize to YAML string.\n")
-	fmt.Fprintf(g.buf, "        returns the YAML string representation of this %s.\n", msgName)
-	fmt.Fprintf(g.buf, "        raises yaml.YAMLError if serialization fails\n")
-	fmt.Fprintf(g.buf, "        \"\"\"\n")
-	// safe_dump emits plain YAML rather than the !!python/object tags yaml.dump would write for a
-	// dataclass, which safe_load in from_yaml refuses to read back.
-	//
-	// PyYAML ships no py.typed marker, so a type checker resolves safe_dump to Unknown and reports
-	// returning it directly as unsound. binding through an annotated local declares the str the
-	// stream=None form always returns
-	fmt.Fprintf(g.buf, "        result: str = yaml.safe_dump(self.to_dict())\n")
-	fmt.Fprintf(g.buf, "        return result\n\n")
-}
+    def to_file(self, path: str | _Path) -> None:
+        _to_file(self, path)
 
-// writePythonFromYAML writes the from_yaml classmethod for a dataclass. creates a new instance from YAML data. function signature: @classmethod def from_yaml(cls, data: str) -> 'ClassName':
-//
-// msgName: the generated class name
-func (g *PythonGenerator) writePythonFromYAML(msgName string) {
-	fmt.Fprintf(g.buf, "    @classmethod\n")
-	fmt.Fprintf(g.buf, "    def from_yaml(cls, data: str) -> '%s':\n", msgName)
-	fmt.Fprintf(g.buf, "        \"\"\"deserialize from YAML string.\n")
-	fmt.Fprintf(g.buf, "        takes a YAML string and returns a new %s instance.\n", msgName)
-	fmt.Fprintf(g.buf, "        raises yaml.YAMLError if the YAML is invalid\n")
-	fmt.Fprintf(g.buf, "        \"\"\"\n")
-	// safe_load is Unknown for the same reason safe_dump is, and passing it straight to from_dict
-	// would satisfy the parameter without any check at all. the None is part of the declared type
-	// rather than a lie a checker would go on to trust: an empty document loads as one
-	fmt.Fprintf(g.buf, "        parsed: Dict[str, Any] | None = yaml.safe_load(data)\n")
-	fmt.Fprintf(g.buf, "        return cls.from_dict(parsed)\n\n")
-}
+    @classmethod
+    def from_file(cls, path: str | _Path) -> '$T':
+        return _from_file(cls, path)
+
+`
+
+const pythonFileHelpers = `def _to_file(obj: Any, path: str | _Path) -> None:
+    ext = _Path(path).suffix.lower()
+    dumpers = {".json": obj.to_json, ".yaml": obj.to_yaml, ".yml": obj.to_yaml, ".txtpb": obj.to_textproto, ".textproto": obj.to_textproto}
+    if ext not in dumpers:
+        raise ValueError(f"unsupported file extension: {ext}")
+    _Path(path).write_text(dumpers[ext](), encoding="utf-8")
+
+def _from_file(cls: Any, path: str | _Path) -> Any:
+    ext = _Path(path).suffix.lower()
+    loaders = {".json": cls.from_json, ".yaml": cls.from_yaml, ".yml": cls.from_yaml, ".txtpb": cls.from_textproto, ".textproto": cls.from_textproto}
+    if ext not in loaders:
+        raise ValueError(f"unsupported file extension: {ext}")
+    return loaders[ext](_Path(path).read_text(encoding="utf-8"))
+
+def _tp_dump(data: Dict[str, Any], schema: Dict[str, Any], ind: int = 0) -> str:
+    pad, out = "  " * ind, []
+    for k, kind in schema.items():
+        if k not in data or data[k] is None:
+            continue
+        v = data[k]
+        if kind == "s":
+            out.append(f"{pad}{k}: {json.dumps(v)}\n")
+        elif callable(kind):
+            out.append(f"{pad}{k} {{\n{_tp_dump(v, kind(), ind + 1)}{pad}}}\n")
+        elif len(kind) == 1:
+            elem = kind[0]
+            if callable(elem):
+                sub = elem()
+                out.extend(f"{pad}{k} {{\n{_tp_dump(x, sub, ind + 1)}{pad}}}\n" for x in v)
+            else:
+                out.extend(f"{pad}{k}: {json.dumps(x)}\n" for x in v)
+        else:
+            _, vk = kind
+            for mk, mv in v.items():
+                if callable(vk):
+                    vs = f"{pad}  value {{\n{_tp_dump(mv, vk(), ind + 2)}{pad}  }}\n"
+                else:
+                    vs = f"{pad}  value: {json.dumps(mv)}\n"
+                out.append(f"{pad}{k} {{\n{pad}  key: {json.dumps(mk)}\n{vs}{pad}}}\n")
+    return "".join(out)
+
+def _tp_load(text: str, schema: Dict[str, Any]) -> Dict[str, Any]:
+    toks = [t for t in _re.findall(r'#[^\n]*|"(?:\\.|[^"\\])*"|[{}:]|[^\s{}:,;#]+', text) if not t.startswith("#")]
+    pos = 0
+
+    def peek() -> str:
+        return toks[pos] if pos < len(toks) else ""
+
+    def nxt() -> str:
+        nonlocal pos
+        if pos >= len(toks):
+            raise ValueError("unexpected EOF in textproto")
+        pos += 1
+        return toks[pos - 1]
+
+    def expect(w: str) -> None:
+        if (g := nxt()) != w:
+            raise ValueError(f"expected {w!r}, got {g!r}")
+
+    def skip_val() -> None:
+        if nxt() != "{":
+            return
+        d = 1
+        while d > 0:
+            x = nxt()
+            d += (x == "{") - (x == "}")
+
+    def read_block(sc: Dict[str, Any]) -> Dict[str, Any]:
+        expect("{")
+        res = read_msg(sc)
+        expect("}")
+        return res
+
+    def read_entry(kk: str, vk: Any) -> tuple[Any, Any]:
+        expect("{")
+        mk: Any = "" if kk == "s" else 0
+        mv: Any = {} if callable(vk) else None
+        while peek() not in ("", "}"):
+            f = nxt()
+            if peek() == ":":
+                nxt()
+            if f == "key":
+                mk = json.loads(nxt())
+            elif f == "value":
+                mv = read_block(vk()) if callable(vk) else json.loads(nxt())
+            else:
+                skip_val()
+        expect("}")
+        return mk, mv
+
+    def read_msg(sc: Dict[str, Any]) -> Dict[str, Any]:
+        res: Dict[str, Any] = {}
+        while peek() not in ("", "}"):
+            k = nxt()
+            if peek() == ":":
+                nxt()
+            kind = sc.get(k)
+            if kind is None:
+                skip_val()
+            elif kind == "s":
+                res[k] = json.loads(nxt())
+            elif callable(kind):
+                res[k] = read_block(kind())
+            elif len(kind) == 1:
+                elem = kind[0]
+                res.setdefault(k, []).append(read_block(elem()) if callable(elem) else json.loads(nxt()))
+            else:
+                mk, mv = read_entry(kind[0], kind[1])
+                res.setdefault(k, {})[mk] = mv
+        return res
+
+    res = read_msg(schema)
+    if pos < len(toks):
+        raise ValueError(f"unexpected trailing token: {toks[pos]!r}")
+    return res
+`
